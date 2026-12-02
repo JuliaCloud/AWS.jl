@@ -131,6 +131,11 @@ end
             e = HTTP.TimeoutError("response_header", 0, 0)
             @test !IMDS.is_connection_exception(e)
             @test IMDS.is_ttl_expired_exception(e)
+        else
+            # The `readtimeout` set by `IMDS._http_request` raises a bare `TimeoutError`
+            e = HTTP.TimeoutError(1)
+            @test !IMDS.is_connection_exception(e)
+            @test IMDS.is_ttl_expired_exception(e)
         end
     end
 
@@ -212,6 +217,53 @@ end
                 @test session.duration == 0
                 @test session.expiration == typemax(Int64)
             end
+        end
+    end
+
+    # When the IMDS hop limit is too low for a container the connection is established and
+    # the token request is acknowledged, but the response never arrives. Ensure the read
+    # timeout set by `IMDS._http_request` triggers the IMDSv1 fallback instead of hanging.
+    @testset "refresh_token! with dropped response" begin
+        server = listen(IPv4("127.0.0.1"), 0)
+        port = getsockname(server)[2]
+        clients = TCPSocket[]
+        server_task = @async try
+            while true
+                sock = accept(server)
+                push!(clients, sock)  # Read the request but never respond
+                @async try
+                    while !eof(sock)
+                        readavailable(sock)
+                    end
+                catch
+                end
+            end
+        catch
+        end
+
+        patch = @patch function HTTP.request(method, url, args...; kwargs...)
+            uri = HTTP.URI(url)
+            @assert uri.host == IMDS.IPv4_ADDRESS
+            local_uri = HTTP.URI(uri; host="127.0.0.1", port=port)
+            return HTTP.request(method, local_uri, args...; kwargs...)
+        end
+
+        try
+            apply(patch) do
+                session = IMDS.Session()
+                msg_regex = r"IMDSv2 token request rejected due to reaching hop limit"
+                task = @async @test_logs (:warn, msg_regex) IMDS.refresh_token!(session)
+                status = timedwait(() -> istaskdone(task), 10 * IMDS.READ_TIMEOUT)
+                @test status === :ok
+                if status === :ok
+                    @test fetch(task) === session
+                    @test isempty(session.token)
+                    @test session.expiration == typemax(Int64)
+                end
+            end
+        finally
+            close(server)
+            foreach(close, clients)
         end
     end
 
