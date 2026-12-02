@@ -224,22 +224,11 @@ end
     # the token request is acknowledged, but the response never arrives. Ensure the read
     # timeout set by `IMDS._http_request` triggers the IMDSv1 fallback instead of hanging.
     @testset "refresh_token! with dropped response" begin
+        # The server never accepts the connection. The kernel still completes the TCP
+        # handshake (via the listen backlog) and acknowledges the request, so the client
+        # waits for a response which never arrives.
         server = listen(IPv4("127.0.0.1"), 0)
         port = getsockname(server)[2]
-        clients = TCPSocket[]
-        server_task = @async try
-            while true
-                sock = accept(server)
-                push!(clients, sock)  # Read the request but never respond
-                @async try
-                    while !eof(sock)
-                        readavailable(sock)
-                    end
-                catch
-                end
-            end
-        catch
-        end
 
         patch = @patch function HTTP.request(method, url, args...; kwargs...)
             uri = HTTP.URI(url)
@@ -266,7 +255,6 @@ end
             end
         finally
             close(server)
-            foreach(close, clients)
         end
     end
 

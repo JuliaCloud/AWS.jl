@@ -149,19 +149,18 @@ function request(
     return response
 end
 
-# Read-phase timeout, in seconds, for IMDS requests. IMDS is link-local and answers in
-# milliseconds, but when the IMDSv2 hop limit drops the token response the connection
-# stays established with the request acknowledged, and without a read timeout the
-# request would wait indefinitely.
-const READ_TIMEOUT = 2
-
+# Set a read-phase timeout, in seconds, for IMDS requests. IMDS is link-local and
+# answers in milliseconds, but when the IMDSv2 hop limit drops the token response the
+# connection stays established with the request acknowledged, and without a read
+# timeout the request would wait indefinitely.
+#
 # HTTP.jl 1.x uses `readtimeout` (must be an `Int`). On 2.x `readtimeout` is deprecated;
 # `response_header_timeout` bounds the wait for the response, and raises a read-phase
 # `HTTP.TimeoutError` that `is_connection_exception` does not claim.
 @static if _HTTP_V2
-    const _READ_TIMEOUT_KW = (; response_header_timeout=READ_TIMEOUT)
+    _read_timeout_kw(timeout::Integer) = (; response_header_timeout=timeout)
 else
-    const _READ_TIMEOUT_KW = (; readtimeout=READ_TIMEOUT)
+    _read_timeout_kw(timeout::Integer) = (; readtimeout=timeout)
 end
 
 function _http_request(args...; status_exception=true, kwargs...)
@@ -177,7 +176,7 @@ function _http_request(args...; status_exception=true, kwargs...)
         @mock HTTP.request(
             args...;
             connect_timeout=1,
-            _READ_TIMEOUT_KW...,
+            _read_timeout_kw(2)...,
             kwargs...,
             status_exception=true,
         )
