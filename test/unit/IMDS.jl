@@ -253,7 +253,10 @@ end
                 session = IMDS.Session()
                 msg_regex = r"IMDSv2 token request rejected due to reaching hop limit"
                 task = @async @test_logs (:warn, msg_regex) IMDS.refresh_token!(session)
-                status = timedwait(() -> istaskdone(task), 10 * IMDS.READ_TIMEOUT)
+                # Without a read timeout the request never returns. The guard is generous
+                # as this is the first real `HTTP.request` in the test suite, and compiling
+                # it can take tens of seconds (e.g. with `--code-coverage` on CI).
+                status = timedwait(() -> istaskdone(task), 120)
                 @test status === :ok
                 if status === :ok
                     @test fetch(task) === session
