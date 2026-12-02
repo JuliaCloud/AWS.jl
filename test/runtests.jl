@@ -20,6 +20,7 @@ using Mocking
 using Pkg
 using Random
 using SHA: sha256
+using Sockets
 using Suppressor
 using Test
 using UUIDs

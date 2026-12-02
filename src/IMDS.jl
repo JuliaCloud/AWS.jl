@@ -149,6 +149,20 @@ function request(
     return response
 end
 
+# Set a read-phase timeout, in seconds, for IMDS requests. IMDS is link-local and
+# answers in milliseconds, but when the IMDSv2 hop limit drops the token response the
+# connection stays established with the request acknowledged, and without a read
+# timeout the request would wait indefinitely.
+#
+# HTTP.jl 1.x uses `readtimeout` (must be an `Int`). On 2.x `readtimeout` is deprecated;
+# `response_header_timeout` bounds the wait for the response, and raises a read-phase
+# `HTTP.TimeoutError` that `is_connection_exception` does not claim.
+@static if _HTTP_V2
+    _read_timeout_kw(timeout::Integer) = (; response_header_timeout=timeout)
+else
+    _read_timeout_kw(timeout::Integer) = (; readtimeout=timeout)
+end
+
 function _http_request(args...; status_exception=true, kwargs...)
     response = try
         # Override the user's `status_exception` so we can consistently handle status
@@ -156,8 +170,16 @@ function _http_request(args...; status_exception=true, kwargs...)
         # to work.
         #
         # Additionally, we set a low connect timeout to have faster responses when
-        # attempting to connect to IMDS outside of EC2.
-        @mock HTTP.request(args...; connect_timeout=1, kwargs..., status_exception=true)
+        # attempting to connect to IMDS outside of EC2, and a read timeout so that a
+        # response dropped by the IMDSv2 hop limit raises an exception (classified by
+        # `is_ttl_expired_exception`) instead of hanging forever.
+        @mock HTTP.request(
+            args...;
+            connect_timeout=1,
+            _read_timeout_kw(2)...,
+            kwargs...,
+            status_exception=true,
+        )
     catch e
         # When running outside of an EC2 instance the link-local address will be unavailable
         # and connections will fail. On EC2 instances where IMDS is disabled a HTTP 403 is
@@ -195,9 +217,10 @@ is_connection_exception(e::Exception) = false
 # https://github.com/JuliaCloud/AWS.jl/issues/649
 #
 # A hop-limit rejection manifests as a read timeout. On HTTP.jl 1.x this surfaces
-# as a `RequestError` wrapping the underlying `IOError`; on 2.x (with `retry=false`)
-# the underlying `IOError` propagates directly, or — when a read-phase timeout such
-# as `request_timeout`/`read_idle_timeout` is configured — as an `HTTP.TimeoutError`
+# as a `RequestError` wrapping the underlying `IOError` (if the OS times out the
+# socket), or as an `HTTP.TimeoutError` from the `readtimeout` set by `_http_request`.
+# On 2.x (with `retry=false`) the underlying `IOError` propagates directly, or the
+# `response_header_timeout` set by `_http_request` raises an `HTTP.TimeoutError`
 # whose `operation` is not connection related (connect-phase timeouts are classified
 # by `is_connection_exception` above).
 const _ETIMEDOUT_IOERROR = Base.IOError("read: connection timed out (ETIMEDOUT)", -110)
@@ -207,6 +230,9 @@ const _ETIMEDOUT_IOERROR = Base.IOError("read: connection timed out (ETIMEDOUT)"
     is_ttl_expired_exception(e::HTTP.TimeoutError) = !_is_connection_failure(e)
 else
     is_ttl_expired_exception(e::HTTP.RequestError) = e.error == _ETIMEDOUT_IOERROR
+    # On 1.x connect timeouts surface as `ConnectError`, so any `TimeoutError` is a
+    # read timeout.
+    is_ttl_expired_exception(e::HTTP.TimeoutError) = true
 end
 is_ttl_expired_exception(e::Exception) = false
 
