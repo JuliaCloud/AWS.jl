@@ -628,6 +628,73 @@ end
             @test !_is_expired(creds)
             @test _is_recently_renewed(creds)
         end
+
+        @testset "failed renewal of still valid credentials" begin
+            failure_modes = [
+                "returns nothing" => () -> nothing,
+                "throws" => () -> error("IMDS unavailable"),
+            ]
+            @testset "renew $desc" for (desc, failure) in failure_modes
+                count = Threads.Atomic{Int}(0)
+                fail = Ref(true)
+                function renew_credentials()
+                    count[] += 1
+                    fail[] && return failure()
+                    return AWSCredentials(
+                        "RENEWED_ACCESS_KEY_ID",
+                        "RENEWED_SECRET_KEY";
+                        expiry=now(UTC) + Hour(1),
+                    )
+                end
+
+                creds = AWSCredentials(
+                    "ORG_ACCESS_KEY_ID",
+                    "ORG_SECRET_KEY";
+                    expiry=now(UTC) + Minute(2),  # about to expire, but still valid
+                    renew=renew_credentials,
+                )
+                creds.renewed_at = now(UTC) - Hour(1)  # not recently renewed
+                @test _is_expired(creds)
+                @test !_is_recently_renewed(creds)
+
+                # The renewal fails, but the current credentials are kept
+                msg = r"Failed to renew AWS credentials"
+                @test (@test_logs (:warn, msg) refresh!(creds)) === creds
+                @test count[] == 1
+                @test creds.access_key_id == "ORG_ACCESS_KEY_ID"
+
+                # Renewal is not attempted again right away
+                @test refresh!(creds) === creds
+                @test count[] == 1
+
+                # Renewal is attempted again once the retry interval has passed
+                creds.renew_failed_at = now(UTC) - Minute(1)
+                @test_logs (:warn, msg) refresh!(creds)
+                @test count[] == 2
+
+                # A forced renewal throws
+                expected_exception = desc == "throws" ? ErrorException : NoCredentials
+                @test_throws expected_exception refresh!(creds; force=true)
+                @test count[] == 3
+                @test creds.access_key_id == "ORG_ACCESS_KEY_ID"
+
+                # Once the credentials have expired a failed renewal throws, even right
+                # after a previous failure
+                creds.expiry = now(UTC) - Second(1)
+                @test_throws expected_exception refresh!(creds)
+                @test count[] == 4
+                @test_throws expected_exception refresh!(creds)
+                @test count[] == 5
+
+                # A successful renewal replaces the credentials and clears the failure
+                fail[] = false
+                @test refresh!(creds) === creds
+                @test count[] == 6
+                @test creds.access_key_id == "RENEWED_ACCESS_KEY_ID"
+                @test creds.renew_failed_at == typemin(DateTime)
+                @test !_is_expired(creds)
+            end
+        end
     end
 
     mktempdir() do dir

@@ -132,11 +132,20 @@ function request(
     # > When token usage is set to `required` (IMDSv2), requests without a valid token or
     # > with an expired token receive a `401 - Unauthorized` HTTP error code.
     # https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html#instance-metadata-v2-how-it-works
+    #
+    # This also applies when the session is using IMDSv1 (empty token): the fallback to
+    # IMDSv1 may have been caused by a transient failure of the token request (e.g. a read
+    # timeout in a busy process mistaken for a hop-limit rejection), and on instances
+    # where IMDSv2 is required the session would otherwise never recover.
     response = try
         _http_request(method, uri, headers; retry=false, status_exception=true)
     catch e
-        if allow_refresh && e isa StatusError && e.status == 401 && !isempty(session.token)
-            refresh_token!(session)
+        retry = allow_refresh && e isa StatusError && e.status == 401
+        retry && refresh_token!(session)
+
+        # Only retry with a token. If the token request fell back to IMDSv1 again a
+        # retry would just repeat the 401.
+        if retry && !isempty(session.token)
             HTTP.setheader(headers, "X-aws-ec2-metadata-token" => session.token)
             _http_request(method, uri, headers; retry=false, status_exception)
         elseif !status_exception && e isa StatusError

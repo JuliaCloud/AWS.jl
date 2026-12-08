@@ -326,12 +326,10 @@ end
             @test r.status == 401
         end
 
-        # Unlikely scenario where the instance metadata services has switched over from
-        # IMDSv2 being optional to required while a long running Julia service on that
-        # instance has session which is set to use IMDSv1 indefinitely.
-        # TODO: We may want to have the code automatically attempt a token refresh when this
-        # occurs but I doubt this scenario will occur in scenario will occur in reality as
-        # instances cannot be configured to use IMDSv1 only.
+        # The session uses IMDSv1 indefinitely but IMDSv2 is required. This happens when a
+        # transient failure of the token request (e.g. a read timeout in a busy process) was
+        # mistaken for a hop-limit rejection, or when the instance switched from IMDSv2
+        # being optional to required. The 401 triggers a new token request.
         token = "token"
         router = Router([
             token_route(token),
@@ -341,11 +339,39 @@ end
             # Emulate a pre-existing session where IMDSv2 was not available.
             session = IMDS.Session("", 60, typemax(Int64))
 
-            # Request attempts to use IMDSv1 but now only IMDSv2 is enabled
+            # Request attempts to use IMDSv1, gets a 401, then retries with a new token
             r = IMDS.request(session, "GET", path; status_exception=false)
-            @test num_requests[] == 1
+            @test num_requests[] == 3
+            @test r isa HTTP.Response
+            @test r.status == 200
+            @test String(r.body) == instance_id
+            @test session.token == token
+        end
+
+        # As above, but the new token request is rejected by the hop limit as well. The
+        # request is not retried without a token.
+        connection_timeout = function (req::HTTP.Request)
+            throw(_ttl_expired_exception())
+        end
+        router = Router([
+            Route("PUT", "/latest/api/token", connection_timeout),
+            secure_route(response_route("GET", path, HTTP.Response(instance_id)), token),
+        ])
+        apply(_imds_patch(router; num_requests)) do
+            session = IMDS.Session("", 60, typemax(Int64))
+            msg_regex = r"IMDSv2 token request rejected due to reaching hop limit"
+            r = @test_logs (:warn, msg_regex) begin
+                IMDS.request(session, "GET", path; status_exception=false)
+            end
+            @test num_requests[] == 2
             @test r isa HTTP.Response
             @test r.status == 401
+            @test isempty(session.token)
+
+            session = IMDS.Session("", 60, typemax(Int64))
+            @test_logs (:warn, msg_regex) begin
+                @test_throws HTTP.StatusError IMDS.request(session, "GET", path)
+            end
         end
 
         # When running in a container running on an EC2 instance and the hop limit is 1 the

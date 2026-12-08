@@ -79,6 +79,10 @@ mutable struct AWSCredentials
     # system clock.
     renewed_at::DateTime
 
+    # UTC timestamp of the last failed renewal attempt, or `typemin(DateTime)` if the last
+    # attempt succeeded. Used to limit renewal attempts after a failure.
+    renew_failed_at::DateTime
+
     lock::ReentrantLock
 
     function AWSCredentials(
@@ -99,6 +103,7 @@ mutable struct AWSCredentials
             expiry,
             renew,
             now(UTC),
+            typemin(DateTime),
             ReentrantLock(),
         )
     end
@@ -212,11 +217,38 @@ too often. We currently limit credential refreshing to occur once per minute.
 """
 _is_recently_renewed(c::AWSCredentials) = now(UTC) - c.renewed_at <= Minute(1)
 
+# Minimum time between renewal attempts after a failed renewal, while the current
+# credentials are still valid.
+const _RENEW_RETRY_INTERVAL = Second(30)
+
+"""
+    _is_recently_failed(creds::AWSCredentials) -> Bool
+
+Determine if a renewal of the credentials failed recently while the credentials are still
+valid. Further renewal attempts are then postponed for `_RENEW_RETRY_INTERVAL` so that a
+failing credential backend is not queried on every request. Once the credentials have
+expired renewal is always attempted.
+"""
+function _is_recently_failed(c::AWSCredentials)
+    t = now(UTC)
+    return t < c.expiry && c.renew_failed_at >= t - _RENEW_RETRY_INTERVAL
+end
+
+function _should_renew(c::AWSCredentials)
+    return _is_expired(c) && !_is_recently_renewed(c) && !_is_recently_failed(c)
+end
+
 """
     refresh!(creds::AWSCredentials; force::Bool=false) -> AWSCredentials
 
 Refresh the credentials if they are expired or our about to. Using `force` will cause the
 credentials to be renewed immediately.
+
+Renewal starts shortly before the credentials expire. If a renewal fails (the `renew`
+function returns `nothing` or throws) while the current credentials are still valid, a
+warning is logged and the current credentials are returned. Renewal is then attempted again
+on later calls, at most once every $(_RENEW_RETRY_INTERVAL). Only once the credentials have
+expired, or when `force=true`, does a failed renewal throw.
 
 ## Arguments
 
@@ -230,7 +262,9 @@ credentials to be renewed immediately.
 ## Throws
 
 - `NoCredentials("Can't find AWS credentials!")`: When no credentials could be found when
-  executing the `renew` function associated with `creds`.
+  executing the `renew` function associated with `creds`, and the current credentials have
+  expired (or `force=true`).
+- Any exception thrown by the `renew` function, under the same conditions.
 """
 function refresh!(creds::AWSCredentials; force::Bool=false)
     renew = creds.renew
@@ -239,23 +273,55 @@ function refresh!(creds::AWSCredentials; force::Bool=false)
     renew === nothing && return creds
 
     # Refresh credentials when forced or they are about to expire and we haven't just
-    # refreshed them.
-    if force || _is_expired(creds) && !_is_recently_renewed(creds)
+    # refreshed them, or just failed to.
+    if force || _should_renew(creds)
         @lock creds.lock begin
-            if force || _is_expired(creds) && !_is_recently_renewed(creds)
-                new_creds = renew()
-                if new_creds === nothing
-                    throw(NoCredentials("Can't find AWS credentials!"))
-                end
-
-                # Mutate `creds` with fields from `new_creds`
-                for f in _AWS_CREDENTIALS_REFRESH_FIELDS
-                    setfield!(creds, f, getfield(new_creds, f))
-                end
+            if force || _should_renew(creds)
+                _renew!(creds, renew; force)
             end
         end
     end
 
+    return creds
+end
+
+function _renew!(creds::AWSCredentials, renew; force::Bool)
+    new_creds = try
+        renew()
+    catch e
+        e isa InterruptException && rethrow()
+        _renew_failed!(creds, e, catch_backtrace(); force)
+        return creds
+    end
+
+    if new_creds === nothing
+        _renew_failed!(creds, NoCredentials("Can't find AWS credentials!"), nothing; force)
+        return creds
+    end
+
+    # Mutate `creds` with fields from `new_creds`. This also resets `renew_failed_at`.
+    for f in _AWS_CREDENTIALS_REFRESH_FIELDS
+        setfield!(creds, f, getfield(new_creds, f))
+    end
+
+    return creds
+end
+
+# Handle a failed renewal: keep the current credentials while they are still valid, and
+# otherwise throw.
+function _renew_failed!(creds::AWSCredentials, e, bt; force::Bool)
+    t = now(UTC)
+    creds.renew_failed_at = t
+
+    if force || t >= creds.expiry
+        bt === nothing ? throw(e) : rethrow()
+    end
+
+    @warn(
+        "Failed to renew AWS credentials, continuing to use the current credentials " *
+            "which expire at $(creds.expiry) UTC",
+        exception = bt === nothing ? e : (e, bt),
+    )
     return creds
 end
 
