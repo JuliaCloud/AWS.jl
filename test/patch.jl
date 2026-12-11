@@ -106,6 +106,60 @@ function _time_too_skewed_patch(retries)
     return p
 end
 
+# Records the `delays` passed to each `retry` call, along with the calling task, while still
+# running the real retry machinery with those delays.
+function _retry_delays_patch(log::Vector)
+    return @patch function Base.retry(f; delays, kwargs...)
+        push!(log, (; task=current_task(), delays=delays))
+        return Base.retry(f; delays=delays, kwargs...)
+    end
+end
+
+function _status_body(status::Integer)
+    status == 200 && return body
+    code = status == 503 ? "SlowDown" : "AccessDenied"
+    return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Error><Code>$code</Code><Message>$code</Message></Error>
+        """
+end
+
+# Simulates an S3-like endpoint at the HTTP client level of both backends, so the
+# backend-specific transport retries run. `next_status(url)` returns the HTTP status for each
+# call: 200 succeeds, 503 is a retryable `SlowDown` and 403 is a non-retryable `AccessDenied`.
+function _http_status_patches(next_status)
+    function _headers(body)
+        return [
+            "Content-Type" => "application/xml", "Content-Length" => string(sizeof(body))
+        ]
+    end
+
+    return [
+        @patch function HTTP.request(method, uri, args...; response_stream, kwargs...)
+            status = next_status(string(uri))
+            body = _status_body(status)
+            write(response_stream, body)
+
+            response = HTTP.Response(
+                status,
+                _headers(body);
+                body=AWS._streamed_body_placeholder(),
+                request=HTTP.Request(method, "/"),
+            )
+            status >= 300 && throw(AWS.statuserror(status, response))
+            return response
+        end
+        @patch function Downloads.request(url; output=nothing, kwargs...)
+            status = next_status(url)
+            body = _status_body(status)
+            output !== nothing && write(output, body)
+            return Downloads.Response(
+                "https", url, status, "HTTP/1.1 $status", _headers(body)
+            )
+        end
+    ]
+end
+
 _cred_file_patch = @patch function dot_aws_credentials_file()
     return ""
 end

@@ -62,6 +62,9 @@ AWS.jl functions.
 """
 const DEFAULT_BACKEND = Ref{AbstractBackend}()
 
+# The `max_backoff` of the config used by the request currently being submitted
+const _SCOPED_MAX_BACKOFF = ScopedValue{Float64}(AWS_MAX_BACKOFF)
+
 Base.@kwdef mutable struct Request
     service::String
     api_version::String
@@ -204,9 +207,13 @@ function submit_request(aws::AbstractAWSConfig, request::Request; return_headers
         return false
     end
 
-    delays = AWSExponentialBackoff(; max_attempts=max_attempts(aws))
+    backoff = max_backoff(aws)
+    delays = AWSExponentialBackoff(; max_attempts=max_attempts(aws), max_backoff=backoff)
 
-    retry(upgrade_error(get_response); check=check, delays=delays)()
+    # The backend-specific retries, made within `_http_request`, use the same `max_backoff`
+    @with _SCOPED_MAX_BACKOFF => backoff begin
+        (@mock retry(upgrade_error(get_response); check=check, delays=delays))()
+    end
 
     if request.use_response_type
         return aws_response
@@ -256,10 +263,10 @@ function _http_request(http_backend::HTTPBackend, request::Request, response_str
                (isa(e, HTTP.StatusError) && _http_status(e) >= 500)
     end
 
-    delays = AWSExponentialBackoff(; max_attempts=4)
+    delays = AWSExponentialBackoff(; max_attempts=4, max_backoff=_SCOPED_MAX_BACKOFF[])
 
     try
-        retry(get_response; check=check, delays=delays)()
+        (@mock retry(get_response; check=check, delays=delays))()
     finally
         # We're unable to read from the `Base.BufferStream` until it has been closed.
         # HTTP.jl will close passed in `response_stream` keyword. This ensures that it

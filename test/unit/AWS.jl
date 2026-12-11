@@ -580,6 +580,154 @@ end
     end
 end
 
+# A custom configuration which removes retry delays through the `max_backoff` accessor
+struct NoBackoffConfig <: AbstractAWSConfig end
+AWS.credentials(::NoBackoffConfig) = nothing
+AWS.region(::NoBackoffConfig) = "us-east-1"
+AWS.max_backoff(::NoBackoffConfig) = 0.0
+
+@testset "retry back-off" begin
+    url = "https://s3.us-east-1.amazonaws.com/sample-bucket"
+    backends = [AWS.HTTPBackend(), AWS.DownloadsBackend()]
+    transport_attempts = 4  # Fixed number of attempts made by each backend
+
+    function _request(backend; url=url)
+        return Request(;
+            service="s3",
+            api_version="api_version",
+            request_method="GET",
+            url=url,
+            backend=backend,
+            use_response_type=true,
+        )
+    end
+
+    # Submits a request to an endpoint which responds with `statuses` in order, repeating the
+    # last status. Returns the result or `AWSException`, the number of HTTP attempts and the
+    # `delays` given to each `retry` call (the request layer first, then the backend).
+    function _submit(aws, backend, statuses)
+        attempts = Ref(0)
+        next_status = _ -> statuses[min(attempts[] += 1, length(statuses))]
+        log = []
+        patches = [
+            Patches._retry_delays_patch(log)
+            Patches._http_status_patches(next_status)
+        ]
+        result = apply(patches) do
+            try
+                AWS.submit_request(aws, _request(backend))
+            catch e
+                e isa AWSException || rethrow()
+                e
+            end
+        end
+        return result, attempts[], [entry.delays for entry in log]
+    end
+
+    _no_delays(delays) = all(d -> d.max_backoff == 0 && all(iszero, d), delays)
+
+    @testset "default back-off: $(nameof(typeof(backend)))" for backend in backends
+        aws = AWSConfig(; creds=nothing, region="us-east-1")
+        result, attempts, delays = _submit(aws, backend, [200])
+
+        @test result isa AWS.Response
+        @test attempts == 1
+        @test length(delays) == 2
+        @test delays[1].max_attempts == AWS.AWS_MAX_RETRY_ATTEMPTS
+        @test delays[2].max_attempts == transport_attempts
+        @test all(d -> d.max_backoff == AWS.AWS_MAX_BACKOFF, delays)
+    end
+
+    no_backoff_configs = [
+        AWSConfig(; creds=nothing, region="us-east-1", max_backoff=0.0), NoBackoffConfig()
+    ]
+
+    @testset "zero back-off: $(nameof(typeof(aws))), $(nameof(typeof(backend)))" for aws in
+                                                                                     no_backoff_configs,
+        backend in backends
+
+        request_attempts = AWS.max_attempts(aws)
+
+        @testset "transient failure recovers in the backend" begin
+            result, attempts, delays = _submit(aws, backend, [503, 503, 200])
+
+            @test result isa AWS.Response
+            @test attempts == 3
+            @test length(delays) == 2
+            @test delays[1].max_attempts == request_attempts
+            @test delays[2].max_attempts == transport_attempts
+            @test _no_delays(delays)
+        end
+
+        @testset "transient failure recovers in the request layer" begin
+            statuses = [fill(503, transport_attempts); 200]
+            result, attempts, delays = _submit(aws, backend, statuses)
+
+            @test result isa AWS.Response
+            @test attempts == transport_attempts + 1
+            @test length(delays) == 3
+            @test _no_delays(delays)
+        end
+
+        @testset "persistent failure exhausts all attempts" begin
+            result, attempts, delays = _submit(aws, backend, [503])
+
+            @test result isa AWSException
+            @test result.code == "SlowDown"
+            @test attempts == request_attempts * transport_attempts
+            @test length(delays) == 1 + request_attempts
+            @test delays[1].max_attempts == request_attempts
+            @test all(d -> d.max_attempts == transport_attempts, delays[2:end])
+            @test _no_delays(delays)
+        end
+
+        @testset "non-retryable failure" begin
+            result, attempts, delays = _submit(aws, backend, [403])
+
+            @test result isa AWSException
+            @test result.code == "AccessDenied"
+            @test attempts == 1
+            @test _no_delays(delays)
+        end
+    end
+
+    @testset "independent configurations" begin
+        no_backoff = AWSConfig(; creds=nothing, region="us-east-1", max_backoff=0.0)
+        default = AWSConfig(; creds=nothing, region="us-east-1")
+
+        # Requests made with `no_backoff` always fail and other requests succeed. Yielding
+        # interleaves the concurrent requests.
+        next_status = url -> (yield(); occursin("no-backoff", url) ? 503 : 200)
+        log = []
+        patches = [
+            Patches._retry_delays_patch(log)
+            Patches._http_status_patches(next_status)
+        ]
+
+        no_backoff_task, default_task = apply(patches) do
+            backend = AWS.HTTPBackend()
+            no_backoff_task = @async try
+                AWS.submit_request(no_backoff, _request(backend; url=url * "-no-backoff"))
+            catch e
+                e
+            end
+            default_task = @async AWS.submit_request(default, _request(backend))
+
+            @test fetch(no_backoff_task) isa AWSException
+            @test fetch(default_task) isa AWS.Response
+            return no_backoff_task, default_task
+        end
+
+        no_backoff_delays = [e.delays for e in log if e.task === no_backoff_task]
+        default_delays = [e.delays for e in log if e.task === default_task]
+
+        @test length(no_backoff_delays) == 1 + AWS.max_attempts(no_backoff)
+        @test _no_delays(no_backoff_delays)
+        @test length(default_delays) == 2
+        @test all(d -> d.max_backoff == AWS.AWS_MAX_BACKOFF, default_delays)
+    end
+end
+
 struct TestBackend <: AWS.AbstractBackend
     param::Int
 end

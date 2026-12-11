@@ -18,4 +18,6 @@ Private = false
 
 ```@docs
 FeatureSet
+AWS.max_attempts
+AWS.max_backoff
 ```

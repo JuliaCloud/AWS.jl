@@ -141,7 +141,7 @@ end
 # Default values for AWS's `standard` retry mode. Note: these can be overridden elsewhere.
 Base.@kwdef struct AWSExponentialBackoff
     max_attempts::Int = AWS_MAX_RETRY_ATTEMPTS
-    max_backoff::Float64 = 20.0
+    max_backoff::Float64 = AWS_MAX_BACKOFF
     rng::AbstractRNG = Random.GLOBAL_RNG
 end
 

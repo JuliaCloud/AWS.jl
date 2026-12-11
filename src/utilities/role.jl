@@ -29,7 +29,13 @@ assume "role-b": `assume_role(assume_role(AWSConfig(), "role-a"), "role-b")`).
 """
 function assume_role(principal::AWSConfig, role; kwargs...)
     creds = assume_role_creds(principal, role; kwargs...)
-    return AWSConfig(creds, principal.region, principal.output, principal.max_attempts)
+    return AWSConfig(
+        creds,
+        principal.region,
+        principal.output,
+        principal.max_attempts,
+        principal.max_backoff,
+    )
 end
 
 """
