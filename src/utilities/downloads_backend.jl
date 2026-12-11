@@ -78,7 +78,7 @@ function _http_request(backend::DownloadsBackend, request::Request, response_str
                isa(e, Downloads.RequestError)
     end
 
-    delays = AWSExponentialBackoff(; max_attempts=4)
+    delays = AWSExponentialBackoff(; max_attempts=4, max_backoff=_SCOPED_MAX_BACKOFF[])
 
     get_response = function ()
         # Use a sacrificial I/O stream so that we only write the `response_stream` once
@@ -109,7 +109,7 @@ function _http_request(backend::DownloadsBackend, request::Request, response_str
     end
 
     try
-        retry(get_response; check=check, delays=delays)()
+        (@mock retry(get_response; check=check, delays=delays))()
     finally
         close(buffer)
 

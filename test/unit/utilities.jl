@@ -99,6 +99,12 @@ end
         @test all(>(0), itr)
         @test all(<=(max_backoff), itr)
     end
+
+    @test AWS.AWSExponentialBackoff().max_backoff == AWS.AWS_MAX_BACKOFF
+
+    # Disabling the delays keeps the number of attempts
+    itr = AWS.AWSExponentialBackoff(; max_attempts=5, max_backoff=0.0)
+    @test collect(itr) == zeros(4)
 end
 
 @testset "_clean_s3_uri" begin

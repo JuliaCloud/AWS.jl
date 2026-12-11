@@ -15,19 +15,86 @@ https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
 """
 max_attempts(::AbstractAWSConfig) = AWS_MAX_RETRY_ATTEMPTS
 
+# https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
+const AWS_MAX_BACKOFF = 20.0
+
+"""
+    max_backoff(::AbstractAWSConfig) -> Float64
+
+The maximum delay, in seconds, between retry attempts. It caps the exponential back-off of
+both the request retries and the retries made by the built-in backends while submitting a
+request. It does not change the number of attempts made (see [`max_attempts`](@ref)).
+
+`AbstractAWSConfig` subtypes may override this to change the default of 20 seconds, per the
+recommendations at https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html
+"""
+max_backoff(::AbstractAWSConfig) = AWS_MAX_BACKOFF
+
+"""
+    AWSConfig(; profile=nothing, creds, region=nothing, output="json", max_attempts=3, max_backoff=20.0)
+
+The standard `AbstractAWSConfig` implementation: the credentials and region used for
+requests, along with how failed requests are retried.
+
+# Keywords
+- `profile`: The AWS profile used to load the credentials and region.
+- `creds`: The `AWSCredentials` to sign requests with, or `nothing` to send unsigned
+  requests. By default credentials are loaded for `profile`.
+- `region`: The AWS region. By default the region is loaded for `profile`.
+- `output`: The response output format.
+- `max_attempts::Int=3`: The number of attempts made for a request which fails with a
+  retryable AWS error, such as throttling. See [`max_attempts`](@ref).
+- `max_backoff::Real=20.0`: The maximum delay, in seconds, between retry attempts. Must not
+  be negative. See [`max_backoff`](@ref).
+
+# Retries
+
+Requests are retried by two layers, each waiting a randomised, exponentially increasing
+delay between attempts capped at `max_backoff`:
+
+- AWS errors which are retryable, such as throttling or expired credentials, are retried
+  up to `max_attempts` times.
+- Within each of those attempts, the built-in `HTTPBackend` and `DownloadsBackend` make up
+  to 4 attempts for connection failures and HTTP 5xx responses.
+
+`max_backoff=0` removes the delays from both layers while keeping every attempt and the
+classification of retryable errors. This is useful for testing retry behaviour against a
+local fake endpoint, but is generally inappropriate for requests to AWS, where the delays
+give throttling and transient failures time to subside.
+
+Removing the delays is different from disabling retries: `max_attempts=1` stops the first
+layer retrying, and does not affect the backend retries.
+
+```julia
+# Retry immediately when testing against a local endpoint
+aws = AWSConfig(; creds=nothing, region="us-east-1", max_backoff=0)
+```
+"""
 mutable struct AWSConfig <: AbstractAWSConfig
     credentials::Union{AWSCredentials,Nothing}
     region::String
     output::String
     max_attempts::Int
+    max_backoff::Float64
+
+    function AWSConfig(creds, region, output, max_attempts, max_backoff)
+        if !(max_backoff >= 0)
+            throw(ArgumentError("`max_backoff` must not be negative, got: $max_backoff"))
+        end
+        return new(creds, region, output, max_attempts, max_backoff)
+    end
 end
 
-# provide a default for the new field since people were using the default constructor
+# provide defaults for the new fields since people were using the default constructor
 AWSConfig(creds, region, output) = AWSConfig(creds, region, output, AWS_MAX_RETRY_ATTEMPTS)
+function AWSConfig(creds, region, output, max_attempts)
+    return AWSConfig(creds, region, output, max_attempts, AWS_MAX_BACKOFF)
+end
 
 credentials(aws::AWSConfig) = aws.credentials
 region(aws::AWSConfig) = aws.region
 max_attempts(aws::AWSConfig) = aws.max_attempts
+max_backoff(aws::AWSConfig) = aws.max_backoff
 
 function AWSConfig(;
     profile=nothing,
@@ -35,9 +102,10 @@ function AWSConfig(;
     region=nothing,
     output="json",
     max_attempts=AWS_MAX_RETRY_ATTEMPTS,
+    max_backoff=AWS_MAX_BACKOFF,
 )
     region = @something region aws_get_region(; profile=profile)
-    return AWSConfig(creds, region, output, max_attempts)
+    return AWSConfig(creds, region, output, max_attempts, max_backoff)
 end
 
 """

@@ -154,3 +154,37 @@ end
         @test current_aws_config() === config1
     end
 end
+
+# A custom configuration which only implements the required interface
+struct MinimalConfig <: AbstractAWSConfig end
+AWS.credentials(::MinimalConfig) = nothing
+AWS.region(::MinimalConfig) = "us-east-1"
+
+@testset "max_backoff" begin
+    @testset "defaults" begin
+        @test AWS.AWS_MAX_BACKOFF == 20.0
+        @test AWS.max_backoff(AWSConfig(; creds=nothing, region="us-east-1")) == 20.0
+        @test AWS.max_backoff(AWSConfig(nothing, "us-east-1", "json")) == 20.0
+        @test AWS.max_backoff(AWSConfig(nothing, "us-east-1", "json", 5)) == 20.0
+        @test AWS.max_backoff(MinimalConfig()) == 20.0
+    end
+
+    @testset "custom" begin
+        config = AWSConfig(; creds=nothing, region="us-east-1", max_backoff=0)
+        @test AWS.max_backoff(config) === 0.0
+        @test AWS.max_attempts(config) == AWS.AWS_MAX_RETRY_ATTEMPTS
+
+        config = AWSConfig(nothing, "us-east-1", "json", 5, 1.5)
+        @test AWS.max_backoff(config) === 1.5
+        @test AWS.max_attempts(config) == 5
+    end
+
+    @testset "invalid" begin
+        for value in (-1, -0.5, NaN)
+            @test_throws ArgumentError AWSConfig(;
+                creds=nothing, region="us-east-1", max_backoff=value
+            )
+            @test_throws ArgumentError AWSConfig(nothing, "us-east-1", "json", 3, value)
+        end
+    end
+end

@@ -27,6 +27,7 @@ end
         @test cfg.region == config.region
         @test cfg.output == config.output
         @test cfg.max_attempts == config.max_attempts
+        @test cfg.max_backoff == config.max_backoff
     end
 
     @testset "role name/ARN" begin
